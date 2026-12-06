@@ -114,6 +114,31 @@ const app = express();
 
 app.set('trust proxy', 1);
 
+// ---------- Origin guard ----------
+// Yalniz Cloudflare-den gelen sorgulari qebul edir (Cloudflare her sorguya
+// X-Origin-Secret basligi elave edir). Azure-da ORIGIN_SECRET teyin olunmalidir.
+// ORIGIN_GUARD_MODE=log   -> yalniz xeberdarliq yazir, bloklamir
+// ORIGIN_GUARD_MODE=block -> basliq duz deyilse 403 verir
+const ORIGIN_SECRET = process.env.ORIGIN_SECRET || '';
+const GUARD_BLOCK = process.env.ORIGIN_GUARD_MODE === 'block';
+const sameSecret = (a, b) => crypto.timingSafeEqual(Buffer.from(sha(a)), Buffer.from(sha(b)));
+if (!ORIGIN_SECRET) {
+  console.warn('XEBERDARLIQ: ORIGIN_SECRET teyin olunmayib, origin guard sondurulub.');
+}
+app.use((req, res, next) => {
+  if (!ORIGIN_SECRET) return next();
+  if (req.path === '/api/health') return next(); // Azure health check ucun
+  const ok = sameSecret(req.get('x-origin-secret') || '', ORIGIN_SECRET);
+  req.fromCloudflare = ok;
+  if (ok) return next();
+  console.warn('Origin guard mismatch:', req.method, req.path);
+  if (GUARD_BLOCK) return res.status(403).type('text/plain').send('Forbidden');
+  next();
+});
+
+// Real istifadeci IP-si: yalniz yoxlanmis Cloudflare sorgularinda CF-Connecting-IP istifade olunur
+const clientIp = (req) => (req.fromCloudflare && req.get('cf-connecting-ip')) || req.ip;
+
 // ---------- Təmir (maintenance) rejimi ----------
 // Azure-da MAINTENANCE=true olanda sayt səhifələri təmir səhifəsini göstərir.
 // /api işləməyə davam edir. Google və robots faylları açıq qalır.
@@ -138,12 +163,19 @@ app.use(
 );
 app.use(express.json({ limit: '10kb' }));
 
-const generalLimiter = rateLimit({ windowMs: 60 * 1000, limit: 120, standardHeaders: true, legacyHeaders: false });
+const generalLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+});
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: clientIp,
   message: { error: 'Çox cəhd. Bir az sonra yenidən yoxla.', message: 'Çox cəhd. Bir az sonra yenidən yoxla.' },
 });
 app.use('/api', generalLimiter);
