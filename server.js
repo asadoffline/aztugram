@@ -103,6 +103,27 @@ const publicUser = (u) => ({
 });
 const fail = (res, code, msg, extra) => res.status(code).json({ error: msg, message: msg, ...(extra || {}) });
 
+// Qadagan olunmus istifadeci adlari (admin, support ve s.). Ad normallasdirilir ki,
+// "Admin", "adm1n", "a d m i n", "аdmin" (kiril a) kimi variantlar da tutulsun.
+const RESERVED_CONTAINS = ['admin', 'moderator', 'aztugram', 'support', 'official', 'staff'];
+const RESERVED_EXACT = ['root', 'mod', 'system', 'help', 'owner', 'sysop'];
+const HOMOGLYPH = { 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'і': 'i' };
+const LEET = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's' };
+function normName(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[аеорсхі]/g, (c) => HOMOGLYPH[c])
+    .replace(/ə/g, 'e').replace(/ı/g, 'i').replace(/ö/g, 'o').replace(/ü/g, 'u').replace(/ş/g, 's').replace(/ç/g, 'c').replace(/ğ/g, 'g')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[0134577@$]/g, (c) => LEET[c] || c)
+    .replace(/[^a-z]/g, '');
+}
+const isReservedName = (name) => {
+  const n = normName(name);
+  return RESERVED_EXACT.includes(n) || RESERVED_CONTAINS.some((w) => n.includes(w));
+};
+
 async function sendVerifyCode(user) {
   const code = String(crypto.randomInt(100000, 1000000));
   db.prepare('UPDATE users SET code_hash=?, code_expires=? WHERE id=?').run(sha(code), now() + 15 * 60 * 1000, user.id);
@@ -178,6 +199,14 @@ const authLimiter = rateLimit({
   keyGenerator: clientIp,
   message: { error: 'Çox cəhd. Bir az sonra yenidən yoxla.', message: 'Çox cəhd. Bir az sonra yenidən yoxla.' },
 });
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+  message: { error: 'Bu şəbəkədən çox qeydiyyat cəhdi oldu. Bir az sonra yenidən yoxla.', message: 'Bu şəbəkədən çox qeydiyyat cəhdi oldu. Bir az sonra yenidən yoxla.' },
+});
 app.use('/api', generalLimiter);
 
 function auth(req, res, next) {
@@ -212,12 +241,15 @@ function optionalAuth(req, _res, next) {
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
 // ---------- Qeydiyyat ----------
-app.post('/api/register', authLimiter, async (req, res) => {
+app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
   try {
     const name = clean(req.body.name, 60);
     const email = clean(req.body.email, 120).toLowerCase();
     const password = String(req.body.password || '');
     if (name.length < 2) return fail(res, 400, 'Ad ən azı 2 simvol olmalıdır.');
+    if (/[<>\u0000-\u001f]/.test(name)) return fail(res, 400, 'Ad etibarsız simvollar ehtiva edir.');
+    // Qadagan adlar (admin, support...). Sayt sahibinin ozunun (ADMIN/POSTER) emaili ucun istisna.
+    if (roleOf(email) === 'user' && isReservedName(name)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad seç.');
     if (!isEmail(email)) return fail(res, 400, 'Email düzgün deyil.');
     if (password.length < 6 || password.length > 100) return fail(res, 400, 'Şifrə 6-100 simvol olmalıdır.');
 
@@ -241,6 +273,8 @@ app.post('/api/register', authLimiter, async (req, res) => {
       console.error('Email xetasi:', e.message);
     }
     if (!sent) {
+      // Admin/poster emailleri heç vaxt avtomatik təsdiqlənmir (başqası adından qeydiyyat olmasın)
+      if (roleOf(email) !== 'user') return fail(res, 503, 'Email göndərilə bilmədi. Bir az sonra yenidən yoxla.');
       // Email gonderile bilmirse, istifadeci bloklanmasin
       db.prepare('UPDATE users SET verified=1 WHERE id=?').run(user.id);
       user.verified = 1;
