@@ -98,6 +98,7 @@ addCol('referred_by', 'INTEGER'); // kimin linki ile gelib
 addCol('ref_awarded_at', 'INTEGER'); // devet xali verilib
 addCol('token_version', 'INTEGER NOT NULL DEFAULT 0'); // sifre deyisende kohne tokenler etibarsiz olur
 addCol('code_attempts', 'INTEGER NOT NULL DEFAULT 0'); // tesdiq kodu ucun sehv cehdler
+addCol('name_key', 'TEXT'); // unikal istifadeci adi ucun normallasdirilmis acar
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref ON users(ref_code)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC)');
 const newRefCode = () => crypto.randomBytes(6).toString('base64url');
@@ -183,6 +184,155 @@ const isReservedName = (name) => {
   const n = normName(name);
   return RESERVED_EXACT.includes(n) || RESERVED_CONTAINS.some((w) => n.includes(w));
 };
+
+// ---------- Unikal istifadeci adi ----------
+// Boyuk-kicik herf FERQLIDIR: "Ali" ve "ali" ayri adlardir.
+// Amma "Ali" ile "Аli" (kiril A) ve artiq bosluqlar eyni sayilir ki, basqasini teqlid etmek olmasin.
+const NAME_HOMO = { 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'і': 'i', 'у': 'y', 'к': 'k', 'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'У': 'Y' };
+const nameKey = (s) =>
+  String(s || '')
+    .normalize('NFKC')
+    .replace(/[​-‏⁠﻿­]/g, '') // gorunmeyen simvollar
+    .replace(/[аеорсхіукАВЕКМНОРСТХІУ]/g, (c) => NAME_HOMO[c])
+    .replace(/\s+/g, ' ')
+    .trim();
+const NAME_TAKEN = 'Bu ad artıq istifadə olunur. Başqa ad seç.';
+const isNameKeyConflict = (e) => e && e.code === 'SQLITE_CONSTRAINT_UNIQUE' && /name_key/.test(e.message);
+
+// Kohne bazada eyni adli hesablar varsa: tesdiqlenmis ve en kohne hesab adini saxlayir,
+// digerlerinin adina reqem elave olunur ("Ali" -> "Ali 2"). Sonra ad unikal indeksle qorunur.
+const fixDuplicateNames = db.transaction(() => {
+  const taken = new Set();
+  const rows = db.prepare('SELECT id, name, name_key FROM users ORDER BY verified DESC, id ASC').all();
+  for (const u of rows) {
+    let name = u.name;
+    let key = nameKey(name);
+    let n = 2;
+    while (taken.has(key)) {
+      name = `${u.name.slice(0, 55)} ${n++}`;
+      key = nameKey(name);
+    }
+    taken.add(key);
+    if (name !== u.name) {
+      db.prepare('UPDATE users SET name=? WHERE id=?').run(name, u.id);
+      db.prepare('UPDATE posts SET author=? WHERE user_id=?').run(name, u.id);
+      db.prepare('UPDATE events SET author=? WHERE user_id=?').run(name, u.id);
+      console.log(`[AD] Tekrar ad deyisdirildi: user ${u.id} -> ${name}`);
+    }
+    if (u.name_key !== key) db.prepare('UPDATE users SET name_key=? WHERE id=?').run(key, u.id);
+  }
+});
+fixDuplicateNames();
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name_key ON users(name_key)');
+
+// Ad bosdursa true. Adi 24 saatdan cox tesdiqlenmemis hesab tutursa, o hesab silinir ki, ad "zebt" olunmasin.
+function nameFree(key, exceptId, exceptEmail) {
+  const h = db.prepare('SELECT id, email, verified, created_at FROM users WHERE name_key=?').get(key);
+  if (!h || h.id === exceptId || (exceptEmail && h.email === exceptEmail)) return true;
+  if (!h.verified && h.created_at < now() - 864e5) {
+    db.prepare('DELETE FROM users WHERE id=?').run(h.id);
+    return true;
+  }
+  return false;
+}
+
+// ---------- Moderasiya: soyus, 18+ ve reklam filtri ----------
+// Metn normallasdirilir ki, "S1KT1R", "s.i.k.t.i.r", "s i k t i r", "siiiktir", kiril "сука" kimi
+// yazilislar da tutulsun. Yeni soz elave etmek ucun asagidaki siyahilara kicik herfle yaz.
+const CYR = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'j', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'x', ц: 'c', ч: 'ch', ш: 'sh', щ: 'sh', ъ: '', ы: 'i', ь: '', э: 'e', ю: 'yu', я: 'ya', і: 'i', ә: 'e', ү: 'u', ө: 'o', ғ: 'g', ҹ: 'c', һ: 'h' };
+const CYR_LOOK = { а: 'a', е: 'e', о: 'o', р: 'p', с: 'c', х: 'x', у: 'y', к: 'k', і: 'i' }; // oxsar herfler
+const MOD_LEET = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', 7: 't', 8: 'b', '@': 'a', $: 's', '!': 'i', '|': 'i' };
+const azFold = (s) =>
+  s.replace(/ə/g, 'e').replace(/ı/g, 'i').replace(/ö/g, 'o').replace(/ü/g, 'u').replace(/ş/g, 's').replace(/ç/g, 'c').replace(/ğ/g, 'g')
+    .normalize('NFKD').replace(/[̀-ͯ]/g, '');
+const squeeze = (w) => w.replace(/(.)\1+/g, '$1'); // "siiiik" -> "sik"
+const baseText = (s) =>
+  String(s || '').normalize('NFKC').replace(/[​-‏⁠﻿­]/g, '').toLowerCase().replace(/̇/g, '');
+// Sozlere bol: her soz ucun herf formasi + original (ş/ö ferqi lazim olan qaydalar ucun)
+function wordsOf(text, map) {
+  const out = [];
+  let singles = '';
+  const flush = () => {
+    if (singles.length >= 3) out.push({ w: squeeze(singles), raw: singles });
+    singles = '';
+  };
+  for (const raw of text.split(/[\s,;:?()[\]{}"'«»“”\-–—_/\\]+/)) {
+    if (!raw) continue;
+    let w = raw.replace(/[а-яёәүөғҹһі]/g, (c) => map[c] ?? c);
+    w = azFold(w).replace(/[0134578@$!|]/g, (c) => MOD_LEET[c] || c).replace(/[^a-z]/g, '');
+    if (!w) continue;
+    if (w.length === 1) { singles += w; continue; } // "s i k t i r" -> "siktir"
+    flush();
+    out.push({ w: squeeze(w), raw: raw.replace(/[^a-zəıöüşçğ]/g, '') });
+  }
+  flush();
+  return out;
+}
+const sq = (a) => a.map(squeeze);
+// 1) Soyusler ve tehqirler (soz bu koklerden biri ile BASLAYIRSA bloklanir)
+const BAD_PREFIX = sq([
+  'siktir', 'sikdir', 'sikerem', 'sikeyim', 'sikdiyim', 'sikis', 'sikilmis', 'sikim', 'siktig',
+  'orospu', 'oruspu', 'qehbe', 'gehbe', 'kahpe', 'fahise', 'qanciq', 'kanciq', 'peyser', 'peyseng', 'pezevenk', 'gotveren', 'gotvere',
+  'dalbayob', 'dolbayob', 'dalbaeb', 'dolbaeb', 'amcig', 'amciq', 'amcik', 'aminakoy', 'aminkoy', 'aminizi', 'anavisik', 'anasinisik',
+  'yarrak', 'yarraq', 'dassaq', 'dasaq', 'gijdillaq', 'ibne', 'serefsiz', 'namussuz', 'gerizekali', 'eclaf',
+  'blyat', 'blyad', 'bliat', 'bljad', 'pizd', 'xuy', 'naxuy', 'nahuy', 'huyovo', 'huesos', 'ebalo', 'eblan', 'ebanat', 'yebat', 'yobany', 'mudak', 'mudil',
+  'pidor', 'pidar', 'gandon', 'zalupa', 'shlyuxa', 'shluxa',
+  'fuck', 'motherf', 'bitch', 'asshole', 'bastard', 'cunt', 'whore', 'slut', 'nigga', 'faggot', 'shitty', 'bullshit',
+]);
+// Bu sozlerin icinde kecirse de bloklanir (birlesik yazilislar ucun: "anavisiktir")
+const BAD_CONTAINS = sq(['siktir', 'sikdir', 'sikerem', 'sikeyim', 'orospu', 'qehbe', 'amcig', 'amciq', 'amcik', 'pezevenk', 'gotveren', 'dalbayob', 'blyat', 'pizda', 'fuck', 'motherf']);
+// Yalniz tam soz kimi (qisa ve basqa menasi ola bilen sozler)
+const BAD_EXACT = new Set(sq(['suka', 'suki', 'sucka', 'blet', 'amk', 'aq', 'mk', 'shit', 'dick', 'pussy', 'dildo', 'penis', 'vagina']));
+const BAD_RX = [
+  /^sik(im|imi|ime|imde|imin|dir|dirin|tir|erem|eyim|esen|ib|is|isi|dim|di|en|er|ecem|eceyem|mek|me|ici|ilen)?$/, // "şikayət", "şik" bloklanmir (asagida)
+  /^am(cik|ciq|cig|ina|inakoy\w*|inkoy\w*)$/,
+  /^pox(u|a|un|unu|lu|dur|du)?$/,
+];
+const BAD_RAW_RX = [/^göt(ü|ün|ünü|ünə|ə|dən|də|veren|vərən)?$/, /^piç(lik|in|i)?$/];
+// 2) 18+ mezmun
+const ADULT_PREFIX = sq(['porn', 'erotik', 'erotic', 'cilpaq', 'escort', 'eskort', 'onlyfans', 'intimxidmet', 'hentai', 'xvideo', 'pornhub', 'sexcam', 'seksxidmet']);
+const ADULT_EXACT = new Set(sq(['sex', 'sexy', 'xxx', 'nude', 'nudes', 'intim', 'seks', 'seksi', 'seksual', 'seksuallig', 'seksualliq', 'nsfw']));
+const ADULT_RX = [/(^|[^\d])18\s*\+/, /\b(18|21)\s*yas(dan)?\s*yuxari/];
+// 3) Reklam (yalniz divar paylasimlarinda)
+const AD_PREFIX = sq(['reklam', 'satilir', 'satiram', 'satiriq', 'satisa', 'endirim', 'kampaniya', 'sifaris', 'promokod', 'promocode', 'kazino', 'casino', 'mostbet', 'ixbet', 'pinup', 'stavka', 'bahis', 'takipci', 'izleyici', 'followers', 'abunecil']);
+const AD_EXACT = new Set(sq(['bet', 'promo']));
+const AD_PHRASES = ['pul qazan', 'abune ol', 'abone ol', 'dm yaz', 'direct yaz', 'directe yaz', 'linke kec', 'linke daxil', 'biodaki link', 'bioda link', 'gunde azn', 'evden is', 'evde isle'];
+const AD_TLD = 'com|net|org|ru|info|xyz|shop|store|io|me|link|site|online|top|tk|ly|gl|gg|biz|club|app|pro|az|tr|uk|us|de|co|tv|cc|ws|su|kz|ua|by|ge|website|space|live|fun|click';
+const URL_RX = new RegExp(`(?:https?:\\/\\/)?(?:www\\.)?((?:[a-z0-9-]+\\.)+(?:${AD_TLD}))(?![a-z0-9-])(?:\\/[^\\s]*)?`, 'gi');
+const ALLOWED_HOSTS = ['aztu.edu.az', 'aztugram.website'];
+const MOD_MSG = {
+  bad: 'Yazında söyüş və ya təhqiredici söz var. Zəhmət olmasa, hörmətli dil istifadə et.',
+  adult: '18+ məzmun paylaşmaq qadağandır.',
+  ad: 'Reklam, link, telefon nömrəsi və satış elanı paylaşmaq qadağandır.',
+};
+// Netice: { ok: true } ve ya { ok: false, reason, message }
+function checkText(text, { ads = false } = {}) {
+  const base = baseText(text);
+  const lists = [wordsOf(base, CYR), wordsOf(base, CYR_LOOK)];
+  const folded = azFold(base);
+  const no = (reason) => ({ ok: false, reason, message: MOD_MSG[reason] });
+  for (const words of lists) {
+    for (const { w, raw } of words) {
+      if (raw.startsWith('ş') && w.startsWith('sik')) continue; // "şik", "şikayət" kimi normal sozler
+      if (BAD_EXACT.has(w) || BAD_PREFIX.some((r) => w.startsWith(r)) || BAD_CONTAINS.some((r) => w.includes(r))) return no('bad');
+      if (BAD_RX.some((rx) => rx.test(w)) && !raw.startsWith('ş')) return no('bad'); // "şik" (qəşəng) icazəlidir
+      if (BAD_RAW_RX.some((rx) => rx.test(raw))) return no('bad');
+      if (ADULT_EXACT.has(w) || ADULT_PREFIX.some((r) => w.startsWith(r))) return no('adult');
+      if (ads && (AD_EXACT.has(w) || AD_PREFIX.some((r) => w.startsWith(r)))) return no('ad');
+    }
+  }
+  if (ADULT_RX.some((rx) => rx.test(folded))) return no('adult');
+  if (ads) {
+    if (AD_PHRASES.some((p) => folded.includes(p))) return no('ad');
+    for (const m of folded.matchAll(URL_RX)) {
+      const host = m[1].toLowerCase();
+      if (!ALLOWED_HOSTS.some((h) => host === h || host.endsWith('.' + h))) return no('ad');
+    }
+    // telefon nomresi (9 ve daha cox reqem)
+    for (const m of folded.matchAll(/\+?\d[\d\s().-]{7,}\d/g)) if (m[0].replace(/\D/g, '').length >= 9) return no('ad');
+  }
+  return { ok: true };
+}
 
 async function sendVerifyCode(user) {
   // 60 saniyede bir defeden tez kod gonderilmir (spam ve brute-force qarsisi)
@@ -371,11 +521,15 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
     if (/[<>\u0000-\u001f]/.test(name)) return fail(res, 400, 'Ad etibarsız simvollar ehtiva edir.');
     // Qadagan adlar (admin, support...). Sayt sahibinin ozunun (ADMIN/POSTER) emaili ucun istisna.
     if (roleOf(email) === 'user' && isReservedName(name)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad seç.');
+    if (!checkText(name).ok) return fail(res, 400, 'Bu ad istifadə oluna bilməz: təhqiredici və ya 18+ söz var.');
     if (!isEmail(email)) return fail(res, 400, 'Email düzgün deyil.');
     if (password.length < 6 || password.length > 100) return fail(res, 400, 'Şifrə 6-100 simvol olmalıdır.');
 
     const existing = db.prepare('SELECT * FROM users WHERE email=?').get(email);
     if (existing && existing.verified) return fail(res, 409, 'Bu email artıq qeydiyyatdan keçib.');
+    // Istifadeci adi unikal olmalidir
+    const key = nameKey(name);
+    if (!nameFree(key, 0, email)) return fail(res, 409, NAME_TAKEN);
 
     // Devet linki (?ref=KOD) ile gelibse, devet edeni tap
     const refCode = clean(req.body.ref, 20);
@@ -385,12 +539,12 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
     const hash = await bcrypt.hash(password, 12);
     let user;
     if (existing) {
-      db.prepare('UPDATE users SET name=?, password_hash=?, referred_by=COALESCE(referred_by, ?) WHERE id=?').run(name, hash, referredBy, existing.id);
+      db.prepare('UPDATE users SET name=?, name_key=?, password_hash=?, referred_by=COALESCE(referred_by, ?) WHERE id=?').run(name, key, hash, referredBy, existing.id);
       user = db.prepare('SELECT * FROM users WHERE id=?').get(existing.id);
     } else {
       const r = db
-        .prepare('INSERT INTO users (name,email,password_hash,verified,created_at,ref_code,referred_by) VALUES (?,?,?,0,?,?,?)')
-        .run(name, email, hash, now(), newRefCode(), referredBy);
+        .prepare('INSERT INTO users (name,name_key,email,password_hash,verified,created_at,ref_code,referred_by) VALUES (?,?,?,?,0,?,?,?)')
+        .run(name, key, email, hash, now(), newRefCode(), referredBy);
       user = db.prepare('SELECT * FROM users WHERE id=?').get(r.lastInsertRowid);
     }
 
@@ -410,6 +564,7 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
     }
     res.json({ ok: true, needsVerify: true, email, message: 'Təsdiq kodu emailinə göndərildi.' });
   } catch (e) {
+    if (isNameKeyConflict(e)) return fail(res, 409, NAME_TAKEN); // eyni anda eyni ad yazilibsa
     console.error(e);
     fail(res, 500, 'Server xətası.');
   }
@@ -472,6 +627,29 @@ app.post('/api/login', authLimiter, async (req, res) => {
 });
 
 app.get('/api/me', auth, (req, res) => res.json({ ok: true, user: publicUser(req.user) }));
+
+// Istifadeci adini deyisme (unikal olmalidir)
+app.post('/api/me/name', auth, friendLimiter, (req, res) => {
+  const name = clean(req.body.name, 60);
+  if (name.length < 2) return fail(res, 400, 'Ad ən azı 2 simvol olmalıdır.');
+  if (/[<>\u0000-\u001f]/.test(name)) return fail(res, 400, 'Ad etibarsız simvollar ehtiva edir.');
+  if (roleOf(req.user.email) === 'user' && isReservedName(name)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad seç.');
+  if (!checkText(name).ok) return fail(res, 400, 'Bu ad istifadə oluna bilməz: təhqiredici və ya 18+ söz var.');
+  const key = nameKey(name);
+  if (!nameFree(key, req.user.id)) return fail(res, 409, NAME_TAKEN);
+  try {
+    db.transaction(() => {
+      db.prepare('UPDATE users SET name=?, name_key=? WHERE id=?').run(name, key, req.user.id);
+      db.prepare('UPDATE posts SET author=? WHERE user_id=?').run(name, req.user.id);
+      db.prepare('UPDATE events SET author=? WHERE user_id=?').run(name, req.user.id);
+    })();
+  } catch (e) {
+    if (isNameKeyConflict(e)) return fail(res, 409, NAME_TAKEN);
+    throw e;
+  }
+  const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+  res.json({ ok: true, user: publicUser(u), message: 'Adın dəyişdirildi.' });
+});
 
 // ---------- Şifrə yeniləmə ----------
 app.post('/api/forgot', authLimiter, async (req, res) => {
@@ -551,6 +729,9 @@ app.post('/api/posts', auth, (req, res) => {
   let category = normCat(req.body.category);
   if (!CATEGORIES.includes(category)) category = 'sual';
   if (text.length < 2) return fail(res, 400, 'Yazı çox qısadır.');
+  // Soyus, 18+ ve reklam qadagandir
+  const mod = checkText(text, { ads: true });
+  if (!mod.ok) return fail(res, 400, mod.message, { reason: mod.reason });
   const r = db.prepare('INSERT INTO posts (user_id,author,category,text,created_at) VALUES (?,?,?,?,?)').run(req.user.id, req.user.name, category, text, now());
   res.json({ ok: true, id: r.lastInsertRowid });
 });
@@ -597,6 +778,8 @@ app.post('/api/events', auth, (req, res) => {
   if (!canPostEvents(req.user.email)) return fail(res, 403, 'Tədbir paylaşmaq icazən yoxdur.');
   const title = clean(req.body.title, 120);
   if (title.length < 3) return fail(res, 400, 'Başlıq çox qısadır.');
+  const mod = checkText([title, req.body.description, req.body.location].map((x) => clean(x, 1000)).join(' '));
+  if (!mod.ok) return fail(res, 400, mod.message, { reason: mod.reason });
   const r = db
     .prepare('INSERT INTO events (user_id,author,title,description,date,location,created_at) VALUES (?,?,?,?,?,?,?)')
     .run(req.user.id, req.user.name, title, clean(req.body.description, 1000), clean(req.body.date, 60), clean(req.body.location, 120), now());
@@ -733,6 +916,8 @@ app.post('/api/messages/:id', auth, msgLimiter, (req, res) => {
   if (!Number.isInteger(id) || !areFriends(me, id)) return fail(res, 403, 'Yalnız dostlarınla yazışa bilərsən.');
   const text = clean(req.body.text, 500);
   if (!text) return fail(res, 400, 'Mesaj boşdur.');
+  const mod = checkText(text); // soyus ve 18+ cat-da da qadagandir
+  if (!mod.ok) return fail(res, 400, mod.message, { reason: mod.reason });
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) return fail(res, 400, 'Mesaj etibarsız simvollar ehtiva edir.');
   const r = db.prepare('INSERT INTO messages (from_id,to_id,text,created_at) VALUES (?,?,?,?)').run(me, id, text, now());
   res.json({ ok: true, message: { id: Number(r.lastInsertRowid), mine: true, text, createdAt: now() } });
