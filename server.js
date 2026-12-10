@@ -117,6 +117,13 @@ CREATE TABLE IF NOT EXISTS game_items (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, game, item)
 );
+CREATE TABLE IF NOT EXISTS game_sessions (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  game TEXT NOT NULL,
+  started_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_game_sessions_user ON game_sessions(user_id, game);
 `);
 // Kohne devet xallari heftelik reytinq ucun jurnala bir defe kocurulur
 if (!db.prepare('SELECT 1 FROM point_log LIMIT 1').get()) {
@@ -158,6 +165,15 @@ const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const now = () => Date.now();
 const isEmail = (s) => typeof s === 'string' && s.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 const clean = (s, max) => String(s || '').trim().slice(0, max);
+// Yeni sifre qaydasi: 8-100 simvol, en azi 1 herf ve 1 reqem, cox yayilmis sifreler qadagandir.
+// Kohne (6-7 simvollu) sifresi olanlar girise bilir, yalniz yeni sifre qoyanda bu qayda isleyir.
+const COMMON_PW = ['12345678', '123456789', '1234567890', 'password', 'password1', 'qwerty123', 'qwertyui', '11111111', '00000000', 'aztugram', 'aztugram1', 'azerbaijan', 'azerbaycan', 'iloveyou', 'abcd1234', 'asdf1234', 'qwerty12'];
+const passwordProblem = (p) => {
+  if (p.length < 8 || p.length > 100) return 'Şifrə 8-100 simvol olmalıdır.';
+  if (!/\p{L}/u.test(p) || !/\d/.test(p)) return 'Şifrədə ən azı 1 hərf və 1 rəqəm olmalıdır.';
+  if (COMMON_PW.includes(p.toLowerCase())) return 'Bu şifrə çox sadədir. Başqa şifrə seç.';
+  return '';
+};
 const roleOf = (email) => (ADMINS.includes(email) ? 'admin' : POSTERS.includes(email) ? 'poster' : 'user');
 const canPostEvents = (email) => ADMINS.includes(email) || POSTERS.includes(email);
 // Tokende yalniz id ve versiya saxlanilir (email/ad tokende gorunmur)
@@ -562,7 +578,8 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
     if (roleOf(email) === 'user' && isReservedName(name)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad seç.');
     if (!checkText(name).ok) return fail(res, 400, 'Bu ad istifadə oluna bilməz: təhqiredici və ya 18+ söz var.');
     if (!isEmail(email)) return fail(res, 400, 'Email düzgün deyil.');
-    if (password.length < 6 || password.length > 100) return fail(res, 400, 'Şifrə 6-100 simvol olmalıdır.');
+    const pwErr = passwordProblem(password);
+    if (pwErr) return fail(res, 400, pwErr);
 
     const existing = db.prepare('SELECT * FROM users WHERE email=?').get(email);
     if (existing && existing.verified) return fail(res, 409, 'Bu email artıq qeydiyyatdan keçib.');
@@ -578,7 +595,9 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
     const hash = await bcrypt.hash(password, 12);
     let user;
     if (existing) {
-      db.prepare('UPDATE users SET name=?, name_key=?, password_hash=?, referred_by=COALESCE(referred_by, ?) WHERE id=?').run(name, key, hash, referredBy, existing.id);
+      // Tesdiqlenmemis hesab yeniden qeydiyyatla yenilenir, amma kohne kod legv olunur.
+      // Tesdiq zamani sifre de yoxlanilir: kodu yalniz emailin sahibi, sifreni ise son qeydiyyati eden bilir.
+      db.prepare('UPDATE users SET name=?, name_key=?, password_hash=?, referred_by=COALESCE(referred_by, ?), code_hash=NULL, code_expires=NULL, code_attempts=0 WHERE id=?').run(name, key, hash, referredBy, existing.id);
       user = db.prepare('SELECT * FROM users WHERE id=?').get(existing.id);
     } else {
       const r = db
@@ -593,14 +612,8 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
     } catch (e) {
       console.error('Email xetasi:', e.message);
     }
-    if (!sent) {
-      // Admin/poster emailleri heç vaxt avtomatik təsdiqlənmir (başqası adından qeydiyyat olmasın)
-      if (roleOf(email) !== 'user') return fail(res, 503, 'Email göndərilə bilmədi. Bir az sonra yenidən yoxla.');
-      // Email gonderile bilmirse, istifadeci bloklanmasin
-      db.prepare('UPDATE users SET verified=1 WHERE id=?').run(user.id);
-      user.verified = 1;
-      return res.json({ ok: true, needsVerify: false, token: signToken(user), user: publicUser(user) });
-    }
+    // Email gonderile bilmirse hesab HEC VAXT avtomatik tesdiqlenmir (basqasinin emaili ile qeydiyyat olmasin)
+    if (!sent) return fail(res, 503, 'Təsdiq kodu göndərilə bilmədi. Bir az sonra yenidən yoxla.');
     res.json({ ok: true, needsVerify: true, email, message: 'Təsdiq kodu emailinə göndərildi.' });
   } catch (e) {
     if (isNameKeyConflict(e)) return fail(res, 409, NAME_TAKEN); // eyni anda eyni ad yazilibsa
@@ -609,11 +622,18 @@ app.post('/api/register', registerLimiter, authLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/verify', authLimiter, (req, res) => {
+app.post('/api/verify', authLimiter, async (req, res) => {
   const email = clean(req.body.email, 120).toLowerCase();
   const code = clean(req.body.code, 10);
+  const password = String(req.body.password || '');
   const u = db.prepare('SELECT * FROM users WHERE email=?').get(email);
   if (!u || !u.code_hash || u.code_expires < now()) return fail(res, 400, 'Kod yanlışdır və ya vaxtı bitib.');
+  // Hesabi yalniz hem emaile girisi olan, hem de sifreni bilen sexs tesdiqleye biler
+  // (basqasi eyni emaille qeydiyyatdan kecib sifreni deyisibse, hesab onun eline kecmesin)
+  if (!(await bcrypt.compare(password, u.password_hash))) {
+    db.prepare('UPDATE users SET code_attempts=code_attempts+1 WHERE id=?').run(u.id);
+    return fail(res, 400, 'Kod və ya şifrə yanlışdır. Şifrə bu emaillə son qeydiyyatda yazdığın şifrədir.');
+  }
   // 5 sehv cehdden sonra kod etibarsiz olur, yeni kod istenmelidir
   if (u.code_attempts >= 5) {
     db.prepare('UPDATE users SET code_hash=NULL, code_expires=NULL WHERE id=?').run(u.id);
@@ -730,7 +750,8 @@ app.post('/api/reset', authLimiter, async (req, res) => {
   try {
     const token = clean(req.body.token, 200);
     const password = String(req.body.password || '');
-    if (password.length < 6 || password.length > 100) return fail(res, 400, 'Şifrə 6-100 simvol olmalıdır.');
+    const pwErr = passwordProblem(password);
+    if (pwErr) return fail(res, 400, pwErr);
     const u = db.prepare('SELECT * FROM users WHERE reset_hash=?').get(sha(token));
     if (!token || !u || u.reset_expires < now()) return fail(res, 400, 'Link etibarsızdır və ya vaxtı bitib.');
     const hash = await bcrypt.hash(password, 12);
@@ -908,6 +929,30 @@ const GAMES = ['quiz', 'word', 'xo', 'memory', 'guess'];
 const GAME_DAILY_CAP = 20; // butun oyunlardan birlikde gunde en cox 20 xal (devet xallari bu limite daxil deyil)
 const GAME_MIN_GAP = 15 * 1000; // iki xal arasinda en az 15 saniye
 const dayStart = (t) => Math.floor((t + BAKU) / 864e5) * 864e5 - BAKU;
+// Xal yalniz serverin acdigi oyun sessiyasi ile verilir: sessiya birdefelikdir, 2 saat kecerlidir
+// ve oyun en az bu qeder saniye davam etmelidir (oyun oynamadan "qalib geldim" sorgusu gondermek olmasin).
+const GAME_MIN_SECONDS = { quiz: 6, word: 6, xo: 3, memory: 10, guess: 3 };
+const GAME_SESSION_TTL = 2 * 3600 * 1000;
+const gameLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 150,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: userKey,
+  message: { error: 'Çox sorğu. Bir az sonra yenidən yoxla.', message: 'Çox sorğu. Bir az sonra yenidən yoxla.' },
+});
+
+app.post('/api/game/start', auth, gameLimiter, (req, res) => {
+  const game = String(req.body.game || '');
+  if (!GAMES.includes(game)) return fail(res, 400, 'Oyun tapılmadı.');
+  const id = crypto.randomBytes(16).toString('hex');
+  db.transaction(() => {
+    // Her istifadecinin her oyunda yalniz 1 aktiv sessiyasi olur; kohneler silinir
+    db.prepare('DELETE FROM game_sessions WHERE (user_id=? AND game=?) OR started_at<?').run(req.user.id, game, now() - GAME_SESSION_TTL);
+    db.prepare('INSERT INTO game_sessions (id,user_id,game,started_at) VALUES (?,?,?,?)').run(id, req.user.id, game, now());
+  })();
+  res.json({ ok: true, sid: id });
+});
 
 app.get('/api/game/seen', auth, (req, res) => {
   const rows = db.prepare("SELECT game, item FROM game_items WHERE user_id=? AND game IN ('quiz','word')").all(req.user.id);
@@ -917,14 +962,21 @@ app.get('/api/game/seen', auth, (req, res) => {
   res.json({ ok: true, seen, today, cap: GAME_DAILY_CAP });
 });
 
-app.post('/api/game/result', auth, friendLimiter, (req, res) => {
+app.post('/api/game/result', auth, gameLimiter, (req, res) => {
   const game = String(req.body.game || '');
   if (!GAMES.includes(game)) return fail(res, 400, 'Oyun tapılmadı.');
   const win = req.body.win === true;
+  const sid = String(req.body.sid || '');
   const items = Array.isArray(req.body.items) ? req.body.items.map(String).filter((x) => /^[a-z0-9]{1,12}$/.test(x)).slice(0, 10) : [];
   if ((game === 'quiz' || game === 'word') && !items.length) return fail(res, 400, 'Məlumat natamamdır.');
   const t = now();
   const result = db.transaction(() => {
+    // Sessiya yoxlanisi: bu istifadeciye ve bu oyuna aid olmali, bir defe islenir
+    const s = /^[a-f0-9]{32}$/.test(sid) ? db.prepare('SELECT * FROM game_sessions WHERE id=?').get(sid) : null;
+    if (s) db.prepare('DELETE FROM game_sessions WHERE id=?').run(sid);
+    const valid = !!s && s.user_id === req.user.id && s.game === game && t - s.started_at <= GAME_SESSION_TTL;
+    if (win && !valid) return { awarded: false, message: 'Oyun sessiyası tapılmadı. Yeni oyuna başla.' };
+    if (win && t - s.started_at < GAME_MIN_SECONDS[game] * 1000) return { awarded: false, message: 'Oyun çox tez bitdi, xal verilmədi.' };
     // Bu sual/soz artiq oynanilibmi?
     const old = items.filter((it) => db.prepare('SELECT 1 FROM game_items WHERE user_id=? AND game=? AND item=?').get(req.user.id, game, it));
     const ins = db.prepare('INSERT OR IGNORE INTO game_items (user_id,game,item,created_at) VALUES (?,?,?,?)');
@@ -1049,5 +1101,31 @@ app.use((err, _req, res, _next) => {
   console.error(err);
   fail(res, err.status || 500, err.status === 400 ? 'Sorğu düzgün deyil.' : 'Server xətası.');
 });
+
+// ---------- Bazanin gundelik ehtiyat nusxesi ----------
+// Her gun DATA_DIR/backups qovluguna bazanin tam ve ardicil (consistent) nusxesi yazilir, son 7 gun saxlanilir.
+// Azure-un oz backup-i bu fayllari da goturur. Islek bazani birbasa kopyalamaq yarimciq fayl vere biler, bu ise etibarlidir.
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP = 7;
+async function backupDb() {
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const day = new Date(now() + BAKU).toISOString().slice(0, 10);
+    const file = path.join(BACKUP_DIR, `aztugram-${day}.db`);
+    if (fs.existsSync(file)) return; // bu gun artiq goturulub
+    await db.backup(file + '.tmp');
+    fs.renameSync(file + '.tmp', file);
+    const old = fs.readdirSync(BACKUP_DIR).filter((f) => /^aztugram-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().slice(0, -BACKUP_KEEP);
+    for (const f of old) fs.unlinkSync(path.join(BACKUP_DIR, f));
+    console.log(`[BACKUP] ${file}`);
+  } catch (e) {
+    console.error('[BACKUP] xeta:', e.message);
+  }
+}
+setTimeout(backupDb, 60 * 1000); // server acilandan 1 deqiqe sonra
+setInterval(backupDb, 3 * 3600 * 1000); // her 3 saatdan bir yoxlanir, gunde 1 nusxe yazilir
+
+// Gozlenilmeyen xetalar loga yazilir (server sessizce cokmesin)
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
 
 app.listen(PORT, () => console.log(`AZTUGRAM API ${PORT} portunda işləyir`));

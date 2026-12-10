@@ -414,7 +414,7 @@ input,select{min-height:44px}
 <dialog id="dg"><h2 id="dh" style="margin-bottom:14px">Daxil ol</h2>
 <input id="an" placeholder="İstifadəçi adın (unikal olmalıdır)" maxlength="30" autocomplete="name" aria-label="Adın">
 <input id="ae" type="email" placeholder="Email (Gmail)" autocomplete="email" aria-label="Email">
-<input id="ap" type="password" placeholder="Şifrə (ən azı 6 simvol)" autocomplete="current-password" aria-label="Şifrə">
+<input id="ap" type="password" placeholder="Şifrə" autocomplete="current-password" aria-label="Şifrə">
 <input id="ac" inputmode="numeric" maxlength="6" placeholder="Emailə gələn 6 rəqəmli kod" aria-label="Təsdiq kodu">
 <p class="msg" id="am" role="status"></p>
 <div class="row"><button class="btn" id="as">Davam et</button><button class="ghost" id="ax">Bağla</button></div>
@@ -692,7 +692,7 @@ function bar(){
 function amode(m){am=m;const v=m==='ver',f=m==='forgot',r=m==='reset';
   $('#dh').textContent={login:'Daxil ol',reg:'Qeydiyyat',ver:'Emaili təsdiqlə',forgot:'Şifrəni yenilə',reset:'Yeni şifrə təyin et'}[m];
   $('#an').hidden=m!=='reg';$('#ae').hidden=r;$('#ap').hidden=v||f;$('#ac').hidden=!v;
-  $('#ap').placeholder=r?'Yeni şifrə (ən azı 6 simvol)':'Şifrə (ən azı 6 simvol)';
+  $('#ap').placeholder=r?'Yeni şifrə (8+ simvol, hərf və rəqəm)':m==='reg'?'Şifrə (8+ simvol, hərf və rəqəm)':'Şifrə';
   $('#aw').textContent=m==='login'?'Hesabın yoxdur? Qeydiyyat':m==='reg'?'Hesabın var? Daxil ol':(f||r)?'Daxil ol səhifəsinə qayıt':'';
   $('#af').hidden=m!=='login';
   $('#am').className='msg';$('#am').textContent=''}
@@ -817,11 +817,11 @@ function mpick(i){if(lk||mc[i].d||mf.includes(i))return;mf.push(i);
   if(mf.length===2){mm++;const[a,b]=mf;
     if(mc[a].e===mc[b].e){mc[a].d=mc[b].d=1;mf=[]}else{lk=true;setTimeout(()=>{mf=[];lk=false;mdraw()},800)}}
   mdraw();if(!mWon&&mc.every(c=>c.d)){mWon=true;gameResult('memory',true)}}
-function mnew(){const e=['🎓','📚','💻','⚡','🧠','🚀','🔬','🎯'];mc=[...e,...e].sort(()=>Math.random()-.5).map(x=>({e:x,d:0}));mf=[];mm=0;lk=false;mWon=false;mdraw()}
+function mnew(){const e=['🎓','📚','💻','⚡','🧠','🚀','🔬','🎯'];mc=[...e,...e].sort(()=>Math.random()-.5).map(x=>({e:x,d:0}));mf=[];mm=0;lk=false;mWon=false;mdraw();gStart('memory')}
 $('#mn').onclick=mnew;mnew();
 /* AzTUPlay: ədəd tap (7 cəhddə tapsan 1 xal) */
 let sec=0,tr=0,gDone=false;
-function gnew(){sec=1+Math.floor(Math.random()*100);tr=0;gDone=false;$('#gm').textContent='Mən 1–100 arası ədəd tutdum.';$('#gi').value=''}
+function gnew(){sec=1+Math.floor(Math.random()*100);tr=0;gDone=false;$('#gm').textContent='Mən 1–100 arası ədəd tutdum.';$('#gi').value='';gStart('guess')}
 $('#gb').onclick=()=>{if(gDone)return;const v=parseInt($('#gi').value);if(isNaN(v)||v<1||v>100)return;tr++;
   if(v===sec){gDone=true;$('#gm').textContent=`Tapdın! ${tr} cəhdə 🎉`;gameResult('guess',tr<=7,tr<=7?null:'Tapdın, amma xal üçün 7 cəhddə tapmaq lazımdır.')}
   else $('#gm').textContent=(v<sec?'Daha böyük ↑':'Daha kiçik ↓')+` (cəhd: ${tr})`;$('#gi').select()};
@@ -835,9 +835,13 @@ const seenAdd=(g,ids)=>{ids.forEach(i=>{if(!GSEEN[g].includes(i))GSEEN[g].push(i
 async function seenSync(){if(!user)return;try{const r=await api('/game/seen');['quiz','word'].forEach(g=>seenAdd(g,r.seen[g]||[]))}catch(e){}}
 let ptT;
 function ptoast(msg,bad){const t=$('#ptoast');t.textContent=msg;t.className='ptoast'+(bad?' bad':'');t.hidden=false;clearTimeout(ptT);ptT=setTimeout(()=>t.hidden=true,4500)}
+/* Hər oyun serverdə birdəfəlik sessiya ilə başlayır (xal yalnız real oyuna verilir) */
+var GSID={};
+function gStart(g){if(!user||!GSID)return;GSID[g]=null;api('/game/start',{m:'POST',b:{game:g}}).then(r=>{GSID[g]=r.sid}).catch(()=>{})}
 async function gameResult(game,win,note,items){
   if(!user){if(win)ptoast((note?note+' ':'')+'Xal qazanmaq üçün daxil ol.',true);return}
-  try{const r=await api('/game/result',{m:'POST',b:{game,win,items:items||[]}});
+  const sid=GSID[game]||'';GSID[game]=null;
+  try{const r=await api('/game/result',{m:'POST',b:{game,win,sid,items:items||[]}});
     if(win||note)ptoast(note&&!r.awarded?note:r.message,!r.awarded);if(r.awarded){user.points=r.points}}
   catch(e){if(win)ptoast(e.message,true)}}
 function pmenu(open){$('#pmenu').hidden=!open;$('#pbg').setAttribute('aria-expanded',open)}
@@ -847,7 +851,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')pmenu(false)});
 function playOpen(g){GAME=g;pmenu(false);$('#g-home').hidden=true;
   document.querySelectorAll('#pl .pgame[data-game]').forEach(x=>x.hidden=x.dataset.game!==g);
   document.querySelectorAll('#pmenu [data-g]').forEach(b=>b.setAttribute('aria-current',b.dataset.g===g?'true':'false'));
-  if(g==='quiz')qzStart();if(g==='word')wdStart();
+  if(g==='quiz')qzStart();else if(g==='word')wdStart();else if(!GSID[g])gStart(g);
   $('#pl').scrollIntoView({behavior:'smooth',block:'start'})}
 document.querySelectorAll('#pmenu [data-g]').forEach(b=>b.onclick=()=>playOpen(b.dataset.g));
 /* ===== AzTU viktorinası: hər raundda 5 yeni sual, suallar təkrarlanmır ===== */
@@ -917,7 +921,7 @@ let QS={ids:[],i:0,ok:0,lock:false};
 function qzStart(){const free=QZ.map((_,i)=>'q'+i).filter(id=>!GSEEN.quiz.includes(id));
   $('#qzp').textContent='Qalan yeni sual: '+free.length;
   if(free.length<5){$('#qz').innerHTML='<div class="empty">Bütün sualları cavablandırmısan! 🎉 Yeni suallar tezliklə əlavə olunacaq.</div>';return}
-  QS={ids:free.sort(()=>Math.random()-.5).slice(0,5),i:0,ok:0,lock:false};seenAdd('quiz',QS.ids);qzDraw()}
+  QS={ids:free.sort(()=>Math.random()-.5).slice(0,5),i:0,ok:0,lock:false};gStart('quiz');seenAdd('quiz',QS.ids);qzDraw()}
 function qzDraw(){if(QS.i>=QS.ids.length)return qzEnd();const q=QZ[+QS.ids[QS.i].slice(1)];
   const ord=[0,1,2,3].sort(()=>Math.random()-.5);
   $('#qz').innerHTML=`<div class="qzbar"><span style="width:${QS.i/5*100}%"></span></div><div class="qzn">Sual ${QS.i+1} / 5 · Düzgün: ${QS.ok}</div><h4 class="qzq">${esc(q[0])}</h4><div class="qzo">${ord.map(k=>`<button type="button" data-k="${k}">${esc(q[1][k])}</button>`).join('')}</div>`;
@@ -936,7 +940,7 @@ const lc=s=>s.toLocaleLowerCase('az');
 function wdStart(){const free=WORDS.map((_,i)=>'w'+i).filter(id=>!GSEEN.word.includes(id));
   $('#wdp').textContent='Qalan yeni söz: '+free.length;$('#wdnr').hidden=true;$('#wdm').textContent='';$('#wdm').className='msg center';
   if(!free.length){$('#wd').innerHTML='<div class="empty">Bütün sözləri tapmısan! 🎉 Yeni sözlər tezliklə əlavə olunacaq.</div>';$('#kb').innerHTML='';WS.done=true;return}
-  const id=free[Math.floor(Math.random()*free.length)];WS={id,w:WORDS[+id.slice(1)],rows:[],cur:'',done:false};seenAdd('word',[id]);wdDraw()}
+  const id=free[Math.floor(Math.random()*free.length)];WS={id,w:WORDS[+id.slice(1)],rows:[],cur:'',done:false};gStart('word');seenAdd('word',[id]);wdDraw()}
 function wdScore(g){const w=[...WS.w],a=[...g],r=Array(5).fill('x'),left={};
   w.forEach((c,i)=>{if(a[i]===c)r[i]='g';else left[c]=(left[c]||0)+1});
   a.forEach((c,i)=>{if(r[i]!=='g'&&left[c]){r[i]='y';left[c]--}});return r}
@@ -976,7 +980,7 @@ function xoPlay(i){if(XO.over||XO.b[i])return;XO.b[i]='X';let w=xoWin(XO.b,'X');
   XO.b[xoAi()]='O';w=xoWin(XO.b,'O');
   if(w){XO.over=true;xoDraw(w);$('#xom').textContent='Kompüter qalib gəldi. Yenidən cəhd et!';return}
   if(XO.b.every(Boolean)){XO.over=true;$('#xom').textContent='Heç-heçə.'}else $('#xom').textContent='Sənin növbən.';xoDraw()}
-function xoNew(){XO={b:Array(9).fill(''),over:false};$('#xom').textContent='Sənin növbən.';xoDraw()}
+function xoNew(){XO={b:Array(9).fill(''),over:false};$('#xom').textContent='Sənin növbən.';xoDraw();gStart('xo')}
 $('#xon').onclick=xoNew;xoNew();
 /* Sual-Cavab: AzTU haqqında məlumat bazası (API açarı lazım deyil, hər şey brauzerdə işləyir) */
 const OFF='https://aztu.edu.az';
