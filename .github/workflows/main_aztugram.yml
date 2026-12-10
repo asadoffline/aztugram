@@ -53,7 +53,7 @@ jobs:
           name: node-app
 
       - name: Login to Azure
-        uses: azure/login@v2
+        uses: azure/login@v3
         with:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_2AF9A4A995914DB0842243D77D99F3EC }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_AEF601DAF0B34C4D8FA749FA84BE2A4F }}
