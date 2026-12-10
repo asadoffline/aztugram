@@ -110,29 +110,6 @@ CREATE TABLE IF NOT EXISTS point_log (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_point_log_time ON point_log(created_at, user_id);
-CREATE TABLE IF NOT EXISTS tree_decos (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  owner_id INTEGER NOT NULL,
-  author_id INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  slot INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  UNIQUE (owner_id, author_id),
-  UNIQUE (owner_id, slot)
-);
-CREATE TABLE IF NOT EXISTS tree_decos_v2 (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  owner_id INTEGER NOT NULL,
-  author_id INTEGER,
-  guest_name TEXT,
-  guest_key TEXT,
-  kind TEXT NOT NULL,
-  slot INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  UNIQUE (owner_id, slot)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_td2_author ON tree_decos_v2(owner_id, author_id) WHERE author_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_td2_guest ON tree_decos_v2(owner_id, guest_key) WHERE guest_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS game_items (
   user_id INTEGER NOT NULL,
   game TEXT NOT NULL,
@@ -141,10 +118,6 @@ CREATE TABLE IF NOT EXISTS game_items (
   PRIMARY KEY (user_id, game, item)
 );
 `);
-// AzTree: qonaqlar da bezek asa bilsin deye yeni cedvele kecid (kohne bezekler bir defe kocurulur)
-if (!db.prepare('SELECT 1 FROM tree_decos_v2 LIMIT 1').get() && db.prepare('SELECT 1 FROM tree_decos LIMIT 1').get()) {
-  db.exec('INSERT OR IGNORE INTO tree_decos_v2 (owner_id,author_id,kind,slot,created_at) SELECT owner_id,author_id,kind,slot,created_at FROM tree_decos');
-}
 // Kohne devet xallari heftelik reytinq ucun jurnala bir defe kocurulur
 if (!db.prepare('SELECT 1 FROM point_log LIMIT 1').get()) {
   db.transaction(() => {
@@ -968,91 +941,6 @@ app.post('/api/game/result', auth, friendLimiter, (req, res) => {
   })();
   const u = db.prepare('SELECT points FROM users WHERE id=?').get(req.user.id);
   res.json({ ok: true, ...result, points: u ? u.points : 0, cap: GAME_DAILY_CAP });
-});
-
-// ---------- AzTree: her istifadecinin yeni il agaci ----------
-// Agacin linki: /?tree=<ref_code>. Linki acan her daxil olmus istifadeci 1 bezek asa biler.
-const TREE_KINDS = ['red', 'gold', 'blue', 'purple', 'silver', 'green', 'star', 'bell', 'candy', 'gift', 'heart', 'snow'];
-const TREE_SLOTS = 48;
-const treeOwner = (code) => (/^[A-Za-z0-9_-]{6,20}$/.test(code) ? db.prepare('SELECT * FROM users WHERE ref_code=? AND verified=1').get(code) : null);
-
-// Qonaq (qeydiyyatsiz) acari: brauzerde saxlanilan tesadufi kod. Bazada yalniz hash-i saxlanilir.
-const guestKey = (k) => (/^[A-Za-z0-9_-]{16,64}$/.test(String(k || '')) ? sha('gk:' + k) : null);
-// Agac bezemek limiti: daxil olmusa istifadeciye, qonaqa IP-ye gore
-const treeLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req) => (req.user ? 'u' + req.user.id : 'ip' + clientIp(req)),
-  message: { error: 'Çox sorğu. Bir az sonra yenidən yoxla.', message: 'Çox sorğu. Bir az sonra yenidən yoxla.' },
-});
-
-app.get('/api/tree/:code', optionalAuth, (req, res) => {
-  const owner = treeOwner(String(req.params.code));
-  if (!owner) return fail(res, 404, 'Ağac tapılmadı.');
-  const gk = guestKey(req.query.gk);
-  const decos = db
-    .prepare('SELECT d.slot, d.kind, d.author_id, d.guest_name, d.guest_key, d.created_at, u.name, u.badge FROM tree_decos_v2 d LEFT JOIN users u ON u.id=d.author_id WHERE d.owner_id=? ORDER BY d.id')
-    .all(owner.id)
-    .map((d) => ({
-      slot: d.slot,
-      kind: d.kind,
-      author: d.author_id ? d.name || 'İstifadəçi' : d.guest_name,
-      badge: !!d.badge,
-      mine: req.user ? d.author_id === req.user.id : !!gk && d.guest_key === gk,
-      createdAt: d.created_at,
-    }));
-  const isOwner = !!req.user && req.user.id === owner.id;
-  const mine = decos.some((d) => d.mine);
-  res.json({
-    ok: true,
-    owner: otherUser(owner),
-    code: owner.ref_code,
-    isOwner,
-    canDecorate: !isOwner && !mine && decos.length < TREE_SLOTS,
-    decorated: mine,
-    slots: TREE_SLOTS,
-    decos,
-  });
-});
-
-// Bezek asmaq ucun qeydiyyat lazim deyil: qonaq adini yazir. Oz agacini qurmaq ucun ise daxil olmaq lazimdir.
-app.post('/api/tree/:code/deco', optionalAuth, treeLimiter, (req, res) => {
-  const owner = treeOwner(String(req.params.code));
-  if (!owner) return fail(res, 404, 'Ağac tapılmadı.');
-  if (req.user && owner.id === req.user.id) return fail(res, 400, 'Öz ağacına bəzək asa bilməzsən. Linki dostlarınla paylaş!');
-  const kind = String(req.body.kind || '');
-  const slot = Number(req.body.slot);
-  if (!TREE_KINDS.includes(kind)) return fail(res, 400, 'Bəzək növü düzgün deyil.');
-  if (!Number.isInteger(slot) || slot < 0 || slot >= TREE_SLOTS) return fail(res, 400, 'Yer düzgün deyil.');
-  let gName = null;
-  let gk = null;
-  if (!req.user) {
-    gk = guestKey(req.body.gk);
-    if (!gk) return fail(res, 400, 'Səhifəni yenilə və yenidən cəhd et.');
-    gName = clean(req.body.name, 30);
-    if (gName.length < 2) return fail(res, 400, 'Adını yaz (ən azı 2 simvol).');
-    if (/[<>\u0000-\u001f]/.test(gName)) return fail(res, 400, 'Ad etibarsız simvollar ehtiva edir.');
-    if (isReservedName(gName)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad yaz.');
-    if (!checkText(gName).ok) return fail(res, 400, 'Bu ad istifadə oluna bilməz: təhqiredici və ya 18+ söz var.');
-  }
-  try {
-    db.prepare('INSERT INTO tree_decos_v2 (owner_id,author_id,guest_name,guest_key,kind,slot,created_at) VALUES (?,?,?,?,?,?,?)').run(
-      owner.id,
-      req.user ? req.user.id : null,
-      gName,
-      gk,
-      kind,
-      slot,
-      now()
-    );
-  } catch (e) {
-    if (/author_id|guest_key/.test(String(e.message))) return fail(res, 409, 'Bu ağaca artıq bəzək asmısan. Hər kəs yalnız 1 bəzək asa bilər.');
-    if (String(e.message).includes('slot')) return fail(res, 409, 'Bu yer artıq tutulub. Başqa yer seç.');
-    throw e;
-  }
-  res.json({ ok: true, message: 'Bəzəyin ağaca asıldı 🎄' });
 });
 
 // ---------- Dostlar ----------
