@@ -99,6 +99,62 @@ addCol('ref_awarded_at', 'INTEGER'); // devet xali verilib
 addCol('token_version', 'INTEGER NOT NULL DEFAULT 0'); // sifre deyisende kohne tokenler etibarsiz olur
 addCol('code_attempts', 'INTEGER NOT NULL DEFAULT 0'); // tesdiq kodu ucun sehv cehdler
 addCol('name_key', 'TEXT'); // unikal istifadeci adi ucun normallasdirilmis acar
+addCol('name_changed_at', 'INTEGER'); // ad ayda bir defe deyisile biler
+addCol('notice_read', 'INTEGER NOT NULL DEFAULT 0'); // tesekkur mesaji oxunubmu (bir defe gosterilir)
+db.exec(`
+CREATE TABLE IF NOT EXISTS point_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  delta INTEGER NOT NULL,
+  reason TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_point_log_time ON point_log(created_at, user_id);
+CREATE TABLE IF NOT EXISTS tree_decos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id INTEGER NOT NULL,
+  author_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  slot INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (owner_id, author_id),
+  UNIQUE (owner_id, slot)
+);
+CREATE TABLE IF NOT EXISTS tree_decos_v2 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id INTEGER NOT NULL,
+  author_id INTEGER,
+  guest_name TEXT,
+  guest_key TEXT,
+  kind TEXT NOT NULL,
+  slot INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (owner_id, slot)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_td2_author ON tree_decos_v2(owner_id, author_id) WHERE author_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_td2_guest ON tree_decos_v2(owner_id, guest_key) WHERE guest_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS game_items (
+  user_id INTEGER NOT NULL,
+  game TEXT NOT NULL,
+  item TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, game, item)
+);
+`);
+// AzTree: qonaqlar da bezek asa bilsin deye yeni cedvele kecid (kohne bezekler bir defe kocurulur)
+if (!db.prepare('SELECT 1 FROM tree_decos_v2 LIMIT 1').get() && db.prepare('SELECT 1 FROM tree_decos LIMIT 1').get()) {
+  db.exec('INSERT OR IGNORE INTO tree_decos_v2 (owner_id,author_id,kind,slot,created_at) SELECT owner_id,author_id,kind,slot,created_at FROM tree_decos');
+}
+// Kohne devet xallari heftelik reytinq ucun jurnala bir defe kocurulur
+if (!db.prepare('SELECT 1 FROM point_log LIMIT 1').get()) {
+  db.transaction(() => {
+    const ins = db.prepare("INSERT INTO point_log (user_id,delta,reason,created_at) VALUES (?,5,'ref',?)");
+    for (const u of db.prepare('SELECT id, referred_by, ref_awarded_at FROM users WHERE ref_awarded_at IS NOT NULL AND referred_by IS NOT NULL').all()) {
+      ins.run(u.id, u.ref_awarded_at);
+      ins.run(u.referred_by, u.ref_awarded_at);
+    }
+  })();
+}
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ref ON users(ref_code)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_users_points ON users(points DESC)');
 const newRefCode = () => crypto.randomBytes(6).toString('base64url');
@@ -144,24 +200,34 @@ const publicUser = (u) => ({
   badge: !!u.badge,
   points: u.points || 0,
   refCode: u.ref_code || '',
+  nameNextChange: u.name_changed_at ? u.name_changed_at + NAME_CHANGE_GAP : 0,
+  notice: !u.notice_read,
 });
+const NAME_CHANGE_GAP = 30 * 864e5; // ad ayda (30 gun) bir defe deyisile biler
 // Basqalarina gosterilen melumat (email gizlidir)
 const otherUser = (u) => ({ id: u.id, name: u.name, badge: !!u.badge });
 const sameHash = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
 // Devet (referral): yeni istifadeci emailini tesdiqleyende her ikisine 5 xal
 const REF_POINTS = 5;
-const REF_DAILY_CAP = 10; // bir nefer gunde en cox 10 devetden xal ala biler (saxta hesab yigmasin)
 const awardReferral = db.transaction((userId) => {
   const u = db.prepare('SELECT id, referred_by, ref_awarded_at, verified FROM users WHERE id=?').get(userId);
   if (!u || !u.verified || !u.referred_by || u.ref_awarded_at) return;
   const ref = db.prepare('SELECT id, verified FROM users WHERE id=?').get(u.referred_by);
   if (!ref || !ref.verified || ref.id === u.id) return;
-  const today = db.prepare('SELECT COUNT(*) AS c FROM users WHERE referred_by=? AND ref_awarded_at>?').get(ref.id, now() - 864e5).c;
-  db.prepare('UPDATE users SET ref_awarded_at=? WHERE id=?').run(now(), u.id); // bir defe
-  if (today >= REF_DAILY_CAP) return;
+  db.prepare('UPDATE users SET ref_awarded_at=? WHERE id=?').run(now(), u.id); // bir defe (devet xalina gunluk limit yoxdur)
   db.prepare('UPDATE users SET points=points+? WHERE id IN (?,?)').run(REF_POINTS, u.id, ref.id);
+  const log = db.prepare("INSERT INTO point_log (user_id,delta,reason,created_at) VALUES (?,?,'ref',?)");
+  log.run(u.id, REF_POINTS, now());
+  log.run(ref.id, REF_POINTS, now());
 });
+// Hefte Baki vaxti ile bazar ertesi 00:00-da baslayir
+const BAKU = 4 * 36e5;
+const weekStart = (t) => {
+  const d = new Date(t + BAKU);
+  const day = (d.getUTCDay() + 6) % 7;
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - day * 864e5 - BAKU;
+};
 const fail = (res, code, msg, extra) => res.status(code).json({ error: msg, message: msg, ...(extra || {}) });
 
 // Qadagan olunmus istifadeci adlari (admin, support ve s.). Ad normallasdirilir ki,
@@ -631,6 +697,14 @@ app.get('/api/me', auth, (req, res) => res.json({ ok: true, user: publicUser(req
 // Istifadeci adini deyisme (unikal olmalidir)
 app.post('/api/me/name', auth, friendLimiter, (req, res) => {
   const name = clean(req.body.name, 60);
+  if (name === req.user.name) return fail(res, 400, 'Bu, onsuz da sənin adındır.');
+  // Ad ayda bir defe deyisile biler
+  const next = req.user.name_changed_at ? req.user.name_changed_at + NAME_CHANGE_GAP : 0;
+  if (next > now()) {
+    const d = new Date(next + BAKU);
+    const when = `${String(d.getUTCDate()).padStart(2, '0')}.${String(d.getUTCMonth() + 1).padStart(2, '0')}.${d.getUTCFullYear()}`;
+    return fail(res, 429, `Adı ayda yalnız bir dəfə dəyişmək olar. Növbəti dəyişiklik: ${when}.`, { nextChange: next });
+  }
   if (name.length < 2) return fail(res, 400, 'Ad ən azı 2 simvol olmalıdır.');
   if (/[<>\u0000-\u001f]/.test(name)) return fail(res, 400, 'Ad etibarsız simvollar ehtiva edir.');
   if (roleOf(req.user.email) === 'user' && isReservedName(name)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad seç.');
@@ -639,7 +713,7 @@ app.post('/api/me/name', auth, friendLimiter, (req, res) => {
   if (!nameFree(key, req.user.id)) return fail(res, 409, NAME_TAKEN);
   try {
     db.transaction(() => {
-      db.prepare('UPDATE users SET name=?, name_key=? WHERE id=?').run(name, key, req.user.id);
+      db.prepare('UPDATE users SET name=?, name_key=?, name_changed_at=? WHERE id=?').run(name, key, now(), req.user.id);
       db.prepare('UPDATE posts SET author=? WHERE user_id=?').run(name, req.user.id);
       db.prepare('UPDATE events SET author=? WHERE user_id=?').run(name, req.user.id);
     })();
@@ -649,6 +723,12 @@ app.post('/api/me/name', auth, friendLimiter, (req, res) => {
   }
   const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
   res.json({ ok: true, user: publicUser(u), message: 'Adın dəyişdirildi.' });
+});
+
+// Tesekkur mesaji: her istifadeciye yalniz bir defe gosterilir
+app.post('/api/me/notice', auth, (req, res) => {
+  db.prepare('UPDATE users SET notice_read=1 WHERE id=?').run(req.user.id);
+  res.json({ ok: true });
 });
 
 // ---------- Şifrə yeniləmə ----------
@@ -700,14 +780,17 @@ const normCat = (c) =>
 
 app.get('/api/posts', optionalAuth, (req, res) => {
   const uid = req.user ? req.user.id : 0;
+  // Kateqoriya secilibse yalniz o kateqoriyanin yazilari qaytarilir
+  const cat = normCat(req.query.cat);
+  const byCat = CATEGORIES.includes(cat);
   const rows = db
     .prepare(
       `SELECT p.*, (SELECT COUNT(*) FROM likes l WHERE l.post_id=p.id) AS likes,
               (SELECT COUNT(*) FROM likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked,
               COALESCE(u.badge,0) AS badge
-       FROM posts p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 100`
+       FROM posts p LEFT JOIN users u ON u.id=p.user_id ${byCat ? 'WHERE p.category=?' : ''} ORDER BY p.id DESC LIMIT 100`
     )
-    .all(uid);
+    .all(...(byCat ? [uid, cat] : [uid]));
   const isAdmin = req.user && ADMINS.includes(req.user.email);
   res.json(
     rows.map((p) => ({
@@ -812,19 +895,164 @@ app.post('/api/admin/users/:id/badge', auth, (req, res) => {
 });
 
 // ---------- Reyting ----------
+// Reyting her hefte yenilenir: hefte erzinde en cox xal qazanan 3 nefer ilk 3 yerdedir
+const weekTop = (from, to, limit) =>
+  db
+    .prepare(
+      `SELECT u.id, u.name, u.badge, SUM(l.delta) AS pts, MIN(l.created_at) AS first
+       FROM point_log l JOIN users u ON u.id=l.user_id
+       WHERE l.created_at>=? AND l.created_at<? AND u.verified=1
+       GROUP BY u.id HAVING pts>0 ORDER BY pts DESC, first ASC LIMIT ?`
+    )
+    .all(from, to, limit)
+    .map((u, i) => ({ ...otherUser(u), points: u.pts, place: i + 1 }));
+
 app.get('/api/ranking', optionalAuth, (req, res) => {
-  const top = db
-    .prepare('SELECT id,name,badge,points FROM users WHERE verified=1 AND points>0 ORDER BY points DESC, id ASC LIMIT 5')
-    .all()
-    .map((u, i) => ({ ...otherUser(u), points: u.points, place: i + 1 }));
+  const ws = weekStart(now());
+  const we = ws + 7 * 864e5;
+  const top = weekTop(ws, we, 3);
+  const last = weekTop(ws - 7 * 864e5, ws, 3);
   let me = null;
   if (req.user) {
     const p = req.user.points || 0;
-    const place = db.prepare('SELECT COUNT(*) AS c FROM users WHERE verified=1 AND (points>? OR (points=? AND id<?))').get(p, p, req.user.id).c + 1;
+    const week = db.prepare('SELECT COALESCE(SUM(delta),0) AS s FROM point_log WHERE user_id=? AND created_at>=? AND created_at<?').get(req.user.id, ws, we).s;
+    let place = null;
+    if (week > 0) {
+      const all = weekTop(ws, we, 100000);
+      const i = all.findIndex((u) => u.id === req.user.id);
+      place = i >= 0 ? i + 1 : null;
+    }
     const invited = db.prepare('SELECT COUNT(*) AS c FROM users WHERE referred_by=? AND verified=1').get(req.user.id).c;
-    me = { points: p, place, invited, refCode: req.user.ref_code };
+    me = { points: p, week, place, invited, refCode: req.user.ref_code };
   }
-  res.json({ ok: true, top, me });
+  res.json({ ok: true, top, last, weekEnds: we, me });
+});
+
+// ---------- AzTUPlay: oyun basi 1 xal ----------
+// Qalib gelen oyuna 1 xal verilir (heftelik ve umumi reytinqe yazilir).
+// Viktorina suallari ve "Soz tap" sozleri her istifadeciye yalniz bir defe dusur: eyni sual/soz ucun xal tekrar verilmir.
+const GAMES = ['quiz', 'word', 'xo', 'memory', 'guess'];
+const GAME_DAILY_CAP = 20; // butun oyunlardan birlikde gunde en cox 20 xal (devet xallari bu limite daxil deyil)
+const GAME_MIN_GAP = 15 * 1000; // iki xal arasinda en az 15 saniye
+const dayStart = (t) => Math.floor((t + BAKU) / 864e5) * 864e5 - BAKU;
+
+app.get('/api/game/seen', auth, (req, res) => {
+  const rows = db.prepare("SELECT game, item FROM game_items WHERE user_id=? AND game IN ('quiz','word')").all(req.user.id);
+  const seen = { quiz: [], word: [] };
+  for (const r of rows) seen[r.game].push(r.item);
+  const today = db.prepare("SELECT COALESCE(SUM(delta),0) AS s FROM point_log WHERE user_id=? AND reason LIKE 'game:%' AND created_at>=?").get(req.user.id, dayStart(now())).s;
+  res.json({ ok: true, seen, today, cap: GAME_DAILY_CAP });
+});
+
+app.post('/api/game/result', auth, friendLimiter, (req, res) => {
+  const game = String(req.body.game || '');
+  if (!GAMES.includes(game)) return fail(res, 400, 'Oyun tapılmadı.');
+  const win = req.body.win === true;
+  const items = Array.isArray(req.body.items) ? req.body.items.map(String).filter((x) => /^[a-z0-9]{1,12}$/.test(x)).slice(0, 10) : [];
+  if ((game === 'quiz' || game === 'word') && !items.length) return fail(res, 400, 'Məlumat natamamdır.');
+  const t = now();
+  const result = db.transaction(() => {
+    // Bu sual/soz artiq oynanilibmi?
+    const old = items.filter((it) => db.prepare('SELECT 1 FROM game_items WHERE user_id=? AND game=? AND item=?').get(req.user.id, game, it));
+    const ins = db.prepare('INSERT OR IGNORE INTO game_items (user_id,game,item,created_at) VALUES (?,?,?,?)');
+    for (const it of items) ins.run(req.user.id, game, it, t);
+    if (!win) return { awarded: false, message: 'Bu dəfə alınmadı. Yenidən cəhd et!' };
+    if (old.length) return { awarded: false, message: 'Bu sual və ya söz üçün xal artıq alınıb.' };
+    const today = db.prepare("SELECT COALESCE(SUM(delta),0) AS s FROM point_log WHERE user_id=? AND reason LIKE 'game:%' AND created_at>=?").get(req.user.id, dayStart(t)).s;
+    if (today >= GAME_DAILY_CAP) return { awarded: false, message: `Bu gün oyunlardan maksimum xalı (${GAME_DAILY_CAP}) toplamısan. Sabah yenə gəl!` };
+    const last = db.prepare("SELECT MAX(created_at) AS m FROM point_log WHERE user_id=? AND reason LIKE 'game:%'").get(req.user.id).m || 0;
+    if (t - last < GAME_MIN_GAP) return { awarded: false, message: 'Çox tez! Növbəti xal üçün bir neçə saniyə gözlə.' };
+    db.prepare('UPDATE users SET points=points+1 WHERE id=?').run(req.user.id);
+    db.prepare('INSERT INTO point_log (user_id,delta,reason,created_at) VALUES (?,1,?,?)').run(req.user.id, 'game:' + game, t);
+    return { awarded: true, message: 'Qələbə! +1 xal qazandın 🎉', today: today + 1 };
+  })();
+  const u = db.prepare('SELECT points FROM users WHERE id=?').get(req.user.id);
+  res.json({ ok: true, ...result, points: u ? u.points : 0, cap: GAME_DAILY_CAP });
+});
+
+// ---------- AzTree: her istifadecinin yeni il agaci ----------
+// Agacin linki: /?tree=<ref_code>. Linki acan her daxil olmus istifadeci 1 bezek asa biler.
+const TREE_KINDS = ['red', 'gold', 'blue', 'purple', 'silver', 'green', 'star', 'bell', 'candy', 'gift', 'heart', 'snow'];
+const TREE_SLOTS = 48;
+const treeOwner = (code) => (/^[A-Za-z0-9_-]{6,20}$/.test(code) ? db.prepare('SELECT * FROM users WHERE ref_code=? AND verified=1').get(code) : null);
+
+// Qonaq (qeydiyyatsiz) acari: brauzerde saxlanilan tesadufi kod. Bazada yalniz hash-i saxlanilir.
+const guestKey = (k) => (/^[A-Za-z0-9_-]{16,64}$/.test(String(k || '')) ? sha('gk:' + k) : null);
+// Agac bezemek limiti: daxil olmusa istifadeciye, qonaqa IP-ye gore
+const treeLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req.user ? 'u' + req.user.id : 'ip' + clientIp(req)),
+  message: { error: 'Çox sorğu. Bir az sonra yenidən yoxla.', message: 'Çox sorğu. Bir az sonra yenidən yoxla.' },
+});
+
+app.get('/api/tree/:code', optionalAuth, (req, res) => {
+  const owner = treeOwner(String(req.params.code));
+  if (!owner) return fail(res, 404, 'Ağac tapılmadı.');
+  const gk = guestKey(req.query.gk);
+  const decos = db
+    .prepare('SELECT d.slot, d.kind, d.author_id, d.guest_name, d.guest_key, d.created_at, u.name, u.badge FROM tree_decos_v2 d LEFT JOIN users u ON u.id=d.author_id WHERE d.owner_id=? ORDER BY d.id')
+    .all(owner.id)
+    .map((d) => ({
+      slot: d.slot,
+      kind: d.kind,
+      author: d.author_id ? d.name || 'İstifadəçi' : d.guest_name,
+      badge: !!d.badge,
+      mine: req.user ? d.author_id === req.user.id : !!gk && d.guest_key === gk,
+      createdAt: d.created_at,
+    }));
+  const isOwner = !!req.user && req.user.id === owner.id;
+  const mine = decos.some((d) => d.mine);
+  res.json({
+    ok: true,
+    owner: otherUser(owner),
+    code: owner.ref_code,
+    isOwner,
+    canDecorate: !isOwner && !mine && decos.length < TREE_SLOTS,
+    decorated: mine,
+    slots: TREE_SLOTS,
+    decos,
+  });
+});
+
+// Bezek asmaq ucun qeydiyyat lazim deyil: qonaq adini yazir. Oz agacini qurmaq ucun ise daxil olmaq lazimdir.
+app.post('/api/tree/:code/deco', optionalAuth, treeLimiter, (req, res) => {
+  const owner = treeOwner(String(req.params.code));
+  if (!owner) return fail(res, 404, 'Ağac tapılmadı.');
+  if (req.user && owner.id === req.user.id) return fail(res, 400, 'Öz ağacına bəzək asa bilməzsən. Linki dostlarınla paylaş!');
+  const kind = String(req.body.kind || '');
+  const slot = Number(req.body.slot);
+  if (!TREE_KINDS.includes(kind)) return fail(res, 400, 'Bəzək növü düzgün deyil.');
+  if (!Number.isInteger(slot) || slot < 0 || slot >= TREE_SLOTS) return fail(res, 400, 'Yer düzgün deyil.');
+  let gName = null;
+  let gk = null;
+  if (!req.user) {
+    gk = guestKey(req.body.gk);
+    if (!gk) return fail(res, 400, 'Səhifəni yenilə və yenidən cəhd et.');
+    gName = clean(req.body.name, 30);
+    if (gName.length < 2) return fail(res, 400, 'Adını yaz (ən azı 2 simvol).');
+    if (/[<>\u0000-\u001f]/.test(gName)) return fail(res, 400, 'Ad etibarsız simvollar ehtiva edir.');
+    if (isReservedName(gName)) return fail(res, 400, 'Bu ad istifadə oluna bilməz. Başqa ad yaz.');
+    if (!checkText(gName).ok) return fail(res, 400, 'Bu ad istifadə oluna bilməz: təhqiredici və ya 18+ söz var.');
+  }
+  try {
+    db.prepare('INSERT INTO tree_decos_v2 (owner_id,author_id,guest_name,guest_key,kind,slot,created_at) VALUES (?,?,?,?,?,?,?)').run(
+      owner.id,
+      req.user ? req.user.id : null,
+      gName,
+      gk,
+      kind,
+      slot,
+      now()
+    );
+  } catch (e) {
+    if (/author_id|guest_key/.test(String(e.message))) return fail(res, 409, 'Bu ağaca artıq bəzək asmısan. Hər kəs yalnız 1 bəzək asa bilər.');
+    if (String(e.message).includes('slot')) return fail(res, 409, 'Bu yer artıq tutulub. Başqa yer seç.');
+    throw e;
+  }
+  res.json({ ok: true, message: 'Bəzəyin ağaca asıldı 🎄' });
 });
 
 // ---------- Dostlar ----------
