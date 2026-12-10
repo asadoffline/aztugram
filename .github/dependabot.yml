@@ -1,0 +1,12 @@
+# Dependabot: hər həftə paketləri yoxlayır, təhlükəsizlik yeniləməsi çıxanda özü Pull Request açır.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
